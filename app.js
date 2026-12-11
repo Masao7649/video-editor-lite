@@ -245,10 +245,30 @@ function tick() {
     if (cur) timelineTime = segTimelineStart(playSegIdx) + (videoEl.currentTime - cur.srcStart) / speed;
   }
   // Xem trước là thẻ <video> thật nên không vẽ canvas nữa — chỉ vẽ khi xuất (để ghi hình).
+  // Khi xuất bằng chế độ manual (RVFC), khung hình đã được vẽ + ghi trong requestExportFrame(),
+  // tick() chỉ cập nhật giao diện, không vẽ lại qua rAF nữa.
   updateTextLayer();
   updatePlayhead();
   updateTimeLabel();
-  if (isExporting) { drawFrame(); updateExportUI(); }
+  if (isExporting) { if (!exportManualFrames) drawFrame(); updateExportUI(); }
+}
+
+/* Vòng lặp ghi khung hình khi xuất (chế độ manual): mỗi khi video trình chiếu một
+   khung hình mới thì vẽ khung đó lên canvas rồi ghi đúng 1 khung hình.
+   Nhờ vậy video xuất ra có nhịp khung hình đều (constant frame rate), không bị
+   trùng/bỏ khung như khi captureStream(30) lấy mẫu canvas theo đồng hồ wall-clock
+   trong lúc rAF bị rớt khung vì máy bận mã hóa — đó là nguyên nhân video lên
+   TikTok bị giật. */
+function requestExportFrame() {
+  if (!isExporting || !exportManualFrames) return;
+  videoEl.requestVideoFrameCallback(() => {
+    if (!isExporting || !exportManualFrames) return;
+    const cur = segments[playSegIdx];
+    if (cur) timelineTime = segTimelineStart(playSegIdx) + (videoEl.currentTime - cur.srcStart) / speed;
+    drawFrame();
+    try { if (exportVideoTrack) exportVideoTrack.requestFrame(); } catch (e) {}
+    requestExportFrame();
+  });
 }
 function updateTimeLabel() {
   $('timeLabel').textContent = fmt(timelineTime) + ' / ' + fmt(totalDuration());
@@ -976,6 +996,7 @@ function renderSheet() {
 /* ---------------- Export ---------------- */
 let isExporting = false, exportCancelled = false, exportMime = '', recChunks = [], recorder = null, exportStream = null;
 let lastExportBlob = null, lastExportName = '';
+let exportManualFrames = false, exportVideoTrack = null; // ghi từng khung hình theo video (requestVideoFrameCallback + requestFrame)
 
 function updateExportUI() {
   const total = totalDuration();
@@ -1005,7 +1026,25 @@ async function startExport() {
   pauseMusic();
   if (music) music.offset = 0;
   seekToTimeline(0);
-  const stream = stage.captureStream(30);
+  // Ghi khung hình theo video thật (manual) khi trình duyệt hỗ trợ:
+  // captureStream(0) + requestFrame() — mỗi khung hình video được ghi đúng 1 lần,
+  // đồng bộ với nhịp trình chiếu của video, cho ra video có frame rate đều,
+  // không giật khi TikTok mã hóa lại. Không hỗ trợ thì quay về captureStream(30).
+  exportManualFrames = typeof videoEl.requestVideoFrameCallback === 'function';
+  exportVideoTrack = null;
+  let stream;
+  if (exportManualFrames) {
+    stream = stage.captureStream(0);
+    exportVideoTrack = stream.getVideoTracks()[0] || null;
+    if (!exportVideoTrack || typeof exportVideoTrack.requestFrame !== 'function') {
+      exportManualFrames = false;
+      try { stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+      stream = stage.captureStream(30);
+      exportVideoTrack = null;
+    }
+  } else {
+    stream = stage.captureStream(30);
+  }
   if (exportDest) {
     const audioTrack = exportDest.stream.getAudioTracks()[0];
     if (audioTrack) stream.addTrack(audioTrack);
@@ -1022,6 +1061,7 @@ async function startExport() {
   videoEl.playbackRate = speed;
   videoEl.play().catch(() => {});
   if (music) startMusic();
+  if (exportManualFrames) requestExportFrame();
 }
 function cancelExport() {
   if (!isExporting) return;
