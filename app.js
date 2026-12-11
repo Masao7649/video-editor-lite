@@ -966,6 +966,7 @@ function renderSheet() {
 
 /* ---------------- Export ---------------- */
 let isExporting = false, exportCancelled = false, exportMime = '', recChunks = [], recorder = null, exportStream = null;
+let lastExportBlob = null, lastExportName = '';
 
 function updateExportUI() {
   const total = totalDuration();
@@ -1044,16 +1045,45 @@ function onExportStop() {
   const p2 = (n) => String(n).padStart(2, '0');
   const fname = 'video-editor-' + now.getFullYear() + p2(now.getMonth() + 1) + p2(now.getDate()) + '-' + p2(now.getHours()) + p2(now.getMinutes()) + '.' + ext;
   const url = URL.createObjectURL(blob);
+  lastExportBlob = blob;
+  lastExportName = fname;
   const dl = $('downloadLink');
   dl.href = url;
   dl.download = fname;
   dl.textContent = 'Tải video xuống (' + fname + ')';
+  // Nút "Lưu vào Ảnh": dùng Web Share API để mở bảng chia sẻ của máy,
+  // người dùng chọn "Lưu video" là video vào thẳng bộ sưu tập (Ảnh).
+  // Cách tải xuống thường chỉ lưu vào Tệp (Files), không vào Ảnh.
+  const file = new File([blob], fname, { type: mime });
+  const canShareFile = !!(navigator.canShare && navigator.canShare({ files: [file] }));
+  $('saveToPhotosBtn').classList.toggle('hidden', !canShareFile);
+  $('savePhotosHint').textContent = canShareFile
+    ? (ext === 'webm'
+      ? 'Video này là định dạng WebM nên Ảnh có thể không nhận — bấm "Lưu vào Ảnh" để thử, hoặc "Tải video xuống" rồi lưu từ Tệp.'
+      : 'Bấm "Lưu vào Ảnh" rồi chọn "Lưu video" trong bảng chia sẻ để lưu vào bộ sưu tập.')
+    : 'Trình duyệt này không hỗ trợ lưu trực tiếp vào Ảnh — bấm "Tải video xuống" rồi mở Tệp để lưu vào Ảnh nhé.';
   $('exportLabel').textContent = 'Xuất xong! (' + fmt(totalDuration()) + ')';
   $('exportBar').style.width = '100%';
   $('exportProgress').classList.add('hidden');
   $('exportDone').classList.remove('hidden');
-  dl.click();
   toast('Đã xuất xong video');
+}
+
+/* Lưu video vừa xuất vào bộ sưu tập (Ảnh) qua bảng chia sẻ của máy. */
+async function saveExportToPhotos() {
+  if (!lastExportBlob) { toast('Chưa có video để lưu.'); return; }
+  const file = new File([lastExportBlob], lastExportName || 'video.mp4', { type: lastExportBlob.type });
+  if (!(navigator.canShare && navigator.canShare({ files: [file] }))) {
+    toast('Trình duyệt này không hỗ trợ lưu trực tiếp vào Ảnh. Bấm "Tải video xuống" rồi lưu từ Tệp nhé.');
+    return;
+  }
+  try {
+    await navigator.share({ files: [file] });
+    toast('Đã mở bảng chia sẻ — chọn "Lưu video" để lưu vào Ảnh.');
+  } catch (e) {
+    if (e && e.name === 'AbortError') return; // người dùng đóng bảng chia sẻ
+    toast('Không chia sẻ được. Thử "Tải video xuống" rồi lưu từ Tệp nhé.');
+  }
 }
 
 /* ---------------- Init & events ---------------- */
@@ -1069,6 +1099,7 @@ function init() {
   $('redoBtn').addEventListener('click', redo);
   $('exportBtn').addEventListener('click', startExport);
   $('cancelExportBtn').addEventListener('click', cancelExport);
+  $('saveToPhotosBtn').addEventListener('click', saveExportToPhotos);
   $('closeExportBtn').addEventListener('click', () => $('exportModal').classList.add('hidden'));
   $('exportModal').addEventListener('click', (e) => { if (e.target === $('exportModal') && !isExporting) $('exportModal').classList.add('hidden'); });
   $('sheetClose').addEventListener('click', closeSheet);

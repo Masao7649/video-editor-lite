@@ -9,12 +9,12 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icon-180.png">
-<link rel="stylesheet" href="style.css?v=3">
+<link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
 <header id="appHeader">
   <button id="newBtn" class="icon-btn" title="Video mới">＋</button>
-  <div class="app-title">Video Editor <span id="appVersion">v3</span></div>
+  <div class="app-title">Video Editor <span id="appVersion">v4</span></div>
   <div class="header-actions">
     <button id="undoBtn" class="hdr-btn" disabled>Hoàn tác</button>
     <button id="redoBtn" class="hdr-btn" disabled>Làm lại</button>
@@ -91,7 +91,9 @@
     </div>
     <div id="exportDone" class="hidden">
       <p class="done-title">Xuất xong!</p>
-      <a id="downloadLink" class="big-btn block" href="#" download>Tải video xuống</a>
+      <button id="saveToPhotosBtn" class="big-btn block">Lưu vào Ảnh</button>
+      <p id="savePhotosHint" class="hint"></p>
+      <a id="downloadLink" class="btn-outline block" href="#" download>Tải video xuống</a>
       <button id="closeExportBtn" class="btn-outline block">Đóng</button>
     </div>
   </div>
@@ -104,6 +106,6 @@
 <input type="file" id="extractInput" accept="video/*" class="hidden">
 <video id="extractVideoEl" playsinline preload="auto" class="hidden"></video>
 
-<script src="app.js?v=3"></script>
+<script src="app.js?v=4"></script>
 </body>
 </html>
