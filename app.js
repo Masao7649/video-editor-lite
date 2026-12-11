@@ -40,6 +40,7 @@ function toast(msg) {
 /* ---------------- State ---------------- */
 let videoReady = false;
 let videoMeta = null; // {duration, width, height}
+let videoFile = null; // File video gốc (để giải mã âm thanh khi xuất ngoại tuyến)
 let segments = [];    // [{srcStart, srcEnd}] in video seconds
 let selSeg = -1;
 let texts = [];       // {id, text, start, end, position, align, size, color, anim}
@@ -558,6 +559,7 @@ function deleteSelected() {
 function onVideoFile(file) {
   if (!file) return;
   pausePlayback();
+  videoFile = file;
   const url = URL.createObjectURL(file);
   videoEl.src = url;
   videoEl.load();
@@ -600,6 +602,7 @@ function clearVideo() {
   pausePlayback();
   videoReady = false;
   videoMeta = null;
+  videoFile = null;
   segments = []; selSeg = -1; texts = [];
   timelineTime = 0;
   videoEl.removeAttribute('src');
@@ -1099,6 +1102,12 @@ function onExportStop() {
     toast('Xuất video thất bại (file trống). Hãy phát thử video rồi xuất lại.');
     return;
   }
+  showExportDone(blob, mime);
+}
+
+/* Hiện bảng "Xuất xong" với nút Lưu vào Ảnh + Tải xuống. Dùng chung cho cả
+   xuất thời gian thực và xuất ngoại tuyến. */
+function showExportDone(blob, mime) {
   const ext = mime.indexOf('mp4') !== -1 ? 'mp4' : 'webm';
   const now = new Date();
   const p2 = (n) => String(n).padStart(2, '0');
@@ -1126,6 +1135,171 @@ function onExportStop() {
   $('exportProgress').classList.add('hidden');
   $('exportDone').classList.remove('hidden');
   toast('Đã xuất xong video');
+}
+
+/* ---------------- Xuất ngoại tuyến (WebCodecs) ---------------- */
+// Xuất ngoại tuyến: mã hóa từng khung hình một (seek + vẽ + encode) với timestamp
+// chính xác, không phụ thuộc vào tốc độ phát thời gian thực nên không rớt khung
+// (bản xuất thời gian thực làm rớt 215/1291 khung trên máy Ortiz, v6/v7/v8 đều
+// không sửa được vì máy không kịp giải mã + vẽ + mã hóa cùng lúc).
+// Cần iOS 17+ (WebCodecs). Không hỗ trợ thì quay về xuất thời gian thực.
+
+function seekVideoTo(time) {
+  return new Promise((resolve) => {
+    if (!videoReady) { resolve(); return; }
+    if (Math.abs(videoEl.currentTime - time) < 0.03) { resolve(); return; }
+    let done = false;
+    const finish = () => { if (done) return; done = true; videoEl.removeEventListener('seeked', finish); resolve(); };
+    videoEl.addEventListener('seeked', finish);
+    setTimeout(finish, 4000); // đề phòng seek bị kẹt
+    try { videoEl.currentTime = time; } catch (e) { finish(); }
+  });
+}
+
+/* Render bản mix âm thanh (tiếng gốc + nhạc nền) ra AudioBuffer bằng
+   OfflineAudioContext — không theo thời gian thực, không rè/giật.
+   Trả về AudioBuffer, hoặc null nếu không có âm thanh nào. */
+async function renderExportAudio(totalSec, sampleRate) {
+  const sr = sampleRate || 44100;
+  const hasOrig = !muteOriginal && !!videoFile;
+  const hasMusic = !!music;
+  if (!hasOrig && !hasMusic) return null;
+  const off = new OfflineAudioContext(2, Math.max(1, Math.ceil(totalSec * sr)), sr);
+  // Tiếng gốc: giải mã từ file video, xếp theo từng đoạn (segment).
+  if (hasOrig) {
+    try {
+      const ab = await videoFile.arrayBuffer();
+      const buf = await off.decodeAudioData(ab);
+      const g = off.createGain(); g.gain.value = 1; g.connect(off.destination);
+      segments.forEach((seg, i) => {
+        const src = off.createBufferSource();
+        src.buffer = buf;
+        src.playbackRate.value = speed;
+        src.connect(g);
+        src.start(segTimelineStart(i), seg.srcStart, seg.srcEnd - seg.srcStart);
+      });
+    } catch (e) { /* video không có âm thanh hoặc giải mã lỗi — bỏ qua tiếng gốc */ }
+  }
+  // Nhạc nền.
+  if (hasMusic) {
+    const g = off.createGain(); g.gain.value = music.volume ?? 0.9; g.connect(off.destination);
+    const src = off.createBufferSource();
+    src.buffer = music.buffer;
+    src.playbackRate.value = music.speed || 1;
+    src.loop = music.loop !== false;
+    src.loopStart = music.trimStart || 0;
+    src.loopEnd = music.trimEnd || music.buffer.duration;
+    src.connect(g);
+    src.start(0, music.trimStart || 0);
+    src.stop(totalSec);
+  }
+  return off.startRendering();
+}
+
+async function startOfflineExport() {
+  if (!videoReady || !segments.length || totalDuration() <= 0) { toast('Hãy nhập video trước.'); return; }
+  if (isExporting) return;
+  // Không hỗ trợ WebCodecs → quay về xuất thời gian thực.
+  if (!window.VideoEncoder || !window.VideoFrame || !window.AudioEncoder || !window.AudioData || !window.Mp4Muxer) {
+    return startExport();
+  }
+  const total = totalDuration();
+  const fps = 30;
+  const totalFrames = Math.max(1, Math.round(total * fps));
+  const W = stage.width, H = stage.height;
+  isExporting = true;
+  exportCancelled = false;
+  $('exportProgress').classList.remove('hidden');
+  $('exportDone').classList.add('hidden');
+  $('exportModal').classList.remove('hidden');
+  document.body.classList.add('exporting');
+  $('exportBar').style.width = '0%';
+  $('exportLabel').textContent = 'Đang xuất ngoại tuyến... 0 / ' + totalFrames + ' khung';
+  pausePlayback();
+  pauseMusic();
+  const setProgress = (done, label) => {
+    $('exportBar').style.width = Math.min(100, (done / totalFrames) * 100).toFixed(1) + '%';
+    $('exportLabel').textContent = label;
+  };
+  try {
+    // Render âm thanh trước (nhanh, ngoại tuyến) để biết có track audio hay không.
+    const audioBuf = await renderExportAudio(total, 44100);
+    if (exportCancelled) throw new Error('cancelled');
+    const muxer = new Mp4Muxer.Muxer({
+      target: new Mp4Muxer.ArrayBufferTarget(),
+      video: { codec: 'avc', width: W, height: H, frameRate: fps },
+      ...(audioBuf ? { audio: { codec: 'aac', numberOfChannels: 2, sampleRate: 44100 } } : {}),
+      fastStart: 'in-memory',
+    });
+    const videoEncoder = new VideoEncoder({
+      output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+      error: (e) => { throw e; },
+    });
+    videoEncoder.configure({ codec: 'avc1.42E01E', width: W, height: H, bitrate: 3000000, framerate: fps });
+    // --- Video: từng khung một, seek chính xác rồi mã hóa với timestamp ---
+    for (let i = 0; i < totalFrames; i++) {
+      if (exportCancelled) throw new Error('cancelled');
+      const t = i / fps;
+      const m = timelineToSource(Math.min(t, total - 0.001));
+      await seekVideoTo(m.source);
+      timelineTime = t;
+      drawFrame();
+      const vf = new VideoFrame(stage, { timestamp: Math.round(t * 1e6) });
+      videoEncoder.encode(vf, { keyFrame: i % 60 === 0 });
+      vf.close();
+      if (i % 5 === 0 || i === totalFrames - 1) setProgress(i + 1, 'Đang xuất ngoại tuyến... ' + (i + 1) + ' / ' + totalFrames + ' khung');
+    }
+    await videoEncoder.flush();
+    videoEncoder.close();
+    // --- Audio: mã hóa bản mix đã render, theo từng đoạn 1024 mẫu ---
+    if (audioBuf && audioBuf.length > 0) {
+      const audioEncoder = new AudioEncoder({
+        output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+        error: (e) => { throw e; },
+      });
+      audioEncoder.configure({ codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels: 2, bitrate: 128000 });
+      const ch0 = audioBuf.getChannelData(0);
+      const ch1 = audioBuf.numberOfChannels > 1 ? audioBuf.getChannelData(1) : ch0;
+      const frameCount = 1024;
+      for (let off = 0; off < audioBuf.length; off += frameCount) {
+        if (exportCancelled) throw new Error('cancelled');
+        const len = Math.min(frameCount, audioBuf.length - off);
+        const planar = new Float32Array(len * 2);
+        planar.set(ch0.subarray(off, off + len), 0);
+        planar.set(ch1.subarray(off, off + len), len);
+        const data = new AudioData({
+          format: 'f32-planar',
+          sampleRate: 44100,
+          numberOfFrames: len,
+          numberOfChannels: 2,
+          timestamp: Math.round((off / 44100) * 1e6),
+          data: planar,
+        });
+        audioEncoder.encode(data);
+        data.close();
+      }
+      await audioEncoder.flush();
+      audioEncoder.close();
+    }
+    muxer.finalize();
+    const blob = new Blob([muxer.target.buffer], { type: 'video/mp4' });
+    if (!blob.size) throw new Error('empty');
+    isExporting = false;
+    document.body.classList.remove('exporting');
+    pausePlayback();
+    showExportDone(blob, 'video/mp4');
+  } catch (e) {
+    isExporting = false;
+    document.body.classList.remove('exporting');
+    pausePlayback();
+    $('exportModal').classList.add('hidden');
+    if (exportCancelled || (e && e.message === 'cancelled')) {
+      toast('Đã hủy xuất video.');
+    } else {
+      toast('Xuất ngoại tuyến lỗi, thử xuất thường. (' + (e && e.message ? e.message : 'lỗi') + ')');
+      startExport();
+    }
+  }
 }
 
 /* Lưu video vừa xuất vào bộ sưu tập (Ảnh) qua bảng chia sẻ của máy. */
@@ -1156,7 +1330,7 @@ function init() {
   stage.addEventListener('click', togglePlay);
   $('undoBtn').addEventListener('click', undo);
   $('redoBtn').addEventListener('click', redo);
-  $('exportBtn').addEventListener('click', startExport);
+  $('exportBtn').addEventListener('click', startOfflineExport); // xuất ngoại tuyến (WebCodecs), tự quay về xuất thường nếu máy không hỗ trợ
   $('cancelExportBtn').addEventListener('click', cancelExport);
   $('saveToPhotosBtn').addEventListener('click', saveExportToPhotos);
   $('closeExportBtn').addEventListener('click', () => $('exportModal').classList.add('hidden'));
