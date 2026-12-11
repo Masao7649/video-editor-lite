@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Video Editor Lite</title>
+<meta name="theme-color" content="#f4f6f8">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="style.css?v=1">
+</head>
+<body>
+<header id="appHeader">
+  <button id="newBtn" class="icon-btn" title="Video mới">＋</button>
+  <div class="app-title">Video Editor <span id="appVersion">v1</span></div>
+  <div class="header-actions">
+    <button id="undoBtn" class="hdr-btn" disabled>Hoàn tác</button>
+    <button id="redoBtn" class="hdr-btn" disabled>Làm lại</button>
+    <button id="exportBtn" class="hdr-btn primary">Xuất video</button>
+  </div>
+</header>
+
+<main id="main">
+  <section id="previewWrap">
+    <canvas id="stage"></canvas>
+    <button id="playBtn" class="hidden" aria-label="Phát / Tạm dừng">▶</button>
+    <div id="timeLabel" class="hidden">0:00 / 0:00</div>
+    <div id="emptyState">
+      <div class="empty-icon">🎬</div>
+      <p class="empty-title">Nhập một video rồi bắt đầu chỉnh sửa</p>
+      <ul class="empty-list">
+        <li>Cắt, tách và xóa từng đoạn video</li>
+        <li>Thêm chữ lên video, chọn vị trí và màu chữ</li>
+        <li>Bộ lọc màu, chỉnh sáng và độ tương phản</li>
+        <li>Chỉnh tốc độ phát video tới 2x</li>
+        <li>Thêm nhạc nền và chỉnh âm lượng</li>
+        <li>Xuất video MP4 hoặc WebM</li>
+      </ul>
+      <button id="importBtn" class="big-btn">Nhập video</button>
+    </div>
+  </section>
+
+  <section id="timelineWrap" class="hidden">
+    <div id="ruler"><span id="rulerLabel">0:00</span><span id="rulerTotal">0:00</span></div>
+    <div id="trackWrap">
+      <div id="track"></div>
+      <div id="playhead"></div>
+    </div>
+    <div id="segBar">
+      <span id="segInfo">Chưa chọn đoạn nào.</span>
+      <button id="splitBtn" class="seg-btn" disabled>Tách</button>
+      <button id="dupBtn" class="seg-btn" disabled>Nhân đôi</button>
+      <button id="delSegBtn" class="seg-btn danger" disabled>Xóa đoạn</button>
+    </div>
+  </section>
+</main>
+
+<nav id="toolbar">
+  <button class="tool-btn" data-tool="cut"><span class="tool-ico">✂️</span><span class="tool-lbl">Cắt</span></button>
+  <button class="tool-btn" data-tool="text"><span class="tool-ico">T</span><span class="tool-lbl">Chữ</span></button>
+  <button class="tool-btn" data-tool="sticker"><span class="tool-ico">😀</span><span class="tool-lbl">Nhãn dán</span></button>
+  <button class="tool-btn" data-tool="audio"><span class="tool-ico">♪</span><span class="tool-lbl">Nhạc</span></button>
+  <button class="tool-btn" data-tool="filter"><span class="tool-ico">◐</span><span class="tool-lbl">Bộ lọc</span></button>
+  <button class="tool-btn" data-tool="speed"><span class="tool-ico">⏩</span><span class="tool-lbl">Tốc độ</span></button>
+  <button class="tool-btn" data-tool="ratio"><span class="tool-ico">▦</span><span class="tool-lbl">Tỉ lệ</span></button>
+</nav>
+
+<section id="sheet" class="hidden">
+  <div id="sheetHandle"></div>
+  <div id="sheetHead">
+    <span id="sheetTitle"></span>
+    <button id="sheetClose" class="icon-btn">✕</button>
+  </div>
+  <div id="sheetBody"></div>
+</section>
+
+<div id="exportModal" class="hidden">
+  <div class="modal-card">
+    <div id="exportProgress">
+      <h3>Đang xuất video...</h3>
+      <div class="progress"><div id="exportBar"></div></div>
+      <p id="exportLabel">0:00 / 0:00</p>
+      <p class="hint">Xuất chạy theo thời gian thực: video 1 phút mất khoảng 1 phút để xuất. Hãy giữ app mở trong lúc xuất.</p>
+      <button id="cancelExportBtn" class="btn-outline danger">Hủy</button>
+    </div>
+    <div id="exportDone" class="hidden">
+      <p class="done-title">Xuất xong!</p>
+      <a id="downloadLink" class="big-btn block" href="#" download>Tải video xuống</a>
+      <button id="closeExportBtn" class="btn-outline block">Đóng</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="hidden"></div>
+
+<input type="file" id="videoInput" accept="video/*" class="hidden">
+<input type="file" id="musicInput" accept="audio/*" class="hidden">
+<input type="file" id="extractInput" accept="video/*" class="hidden">
+<video id="videoEl" playsinline preload="auto" class="hidden"></video>
+<video id="extractVideoEl" playsinline preload="auto" class="hidden"></video>
+
+<script src="app.js?v=1"></script>
+</body>
+</html>
