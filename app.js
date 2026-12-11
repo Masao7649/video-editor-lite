@@ -5,7 +5,11 @@
    - AudioContext is created LAZILY on a user gesture (play/export) only, NEVER at load.
      Connecting videoEl to a suspended AudioContext at load gates iOS video loading (black video).
    - Audio fetched from a URL is decoded with a SEPARATE decode-only AudioContext.
-   - No service worker. Assets load with ?v=1 so updates are never served stale.
+   - No service worker. Assets load with ?v=N so updates are never served stale.
+   - PREVIEW = the real <video> element (hardware-decoded, GPU-composited), NOT a canvas.
+     Canvas is only drawn during EXPORT (to bake filters/text into the recording).
+     Drawing every frame to a canvas for preview is what made playback stutter.
+     Filters go on the video via CSS filter (GPU), text overlays are HTML divs over it.
 */
 
 const $ = (id) => document.getElementById(id);
@@ -184,7 +188,8 @@ function seekToTimeline(t) {
   const m = timelineToSource(timelineTime);
   playSegIdx = m.index;
   if (Math.abs(videoEl.currentTime - m.source) > 0.08) videoEl.currentTime = m.source;
-  drawFrame();
+  // Xem trước là thẻ <video> thật nên tự hiện đúng khung hình; chỉ cần cập nhật chữ phủ.
+  updateTextLayer();
   updateTimeLabel();
   updatePlayhead();
 }
@@ -231,19 +236,18 @@ function tick() {
         pausePlayback();
         updatePlayhead();
         updateTimeLabel();
-        drawFrame();
+        updateTextLayer();
         return;
       }
     }
     const cur = segments[playSegIdx];
     if (cur) timelineTime = segTimelineStart(playSegIdx) + (videoEl.currentTime - cur.srcStart) / speed;
   }
-  // Khi tạm dừng thì không vẽ lại mỗi khung hình (tiết kiệm pin/CPU); khung hình đã được vẽ
-  // khi seek / đổi bộ lọc / đổi chữ, và khi video seek xong (sự kiện 'seeked').
-  if (playing || isExporting) drawFrame();
+  // Xem trước là thẻ <video> thật nên không vẽ canvas nữa — chỉ vẽ khi xuất (để ghi hình).
+  updateTextLayer();
   updatePlayhead();
   updateTimeLabel();
-  if (isExporting) updateExportUI();
+  if (isExporting) { drawFrame(); updateExportUI(); }
 }
 function updateTimeLabel() {
   $('timeLabel').textContent = fmt(timelineTime) + ' / ' + fmt(totalDuration());
@@ -332,6 +336,56 @@ function drawTexts() {
   });
 }
 
+/* ---------------- Xem trước bằng <video> thật ---------------- */
+function applyPreviewStyle() {
+  if (!videoReady) return;
+  videoEl.style.filter = buildFilterString();
+  let sx = 1, sy = 1;
+  if (rotation === 90 || rotation === 270) {
+    const bw = $('previewBox').clientWidth || 1, bh = $('previewBox').clientHeight || 1;
+    const s = Math.min(bw / bh, bh / bw);
+    sx = s; sy = s;
+  }
+  if (flipH) sx = -sx;
+  videoEl.style.transform = 'rotate(' + rotation + 'deg) scale(' + sx + ',' + sy + ')';
+}
+
+/* Chữ phủ lên video bằng thẻ HTML (mượt, không vẽ canvas). */
+function renderTextLayer() {
+  const layer = $('textLayer');
+  if (!layer) return;
+  layer.innerHTML = '';
+  const bw = $('previewBox').clientWidth || $('previewWrap').clientWidth || 720;
+  texts.forEach((t) => {
+    const d = document.createElement('div');
+    d.className = 'ov-text';
+    d.textContent = t.text;
+    d.style.color = t.color;
+    d.style.fontSize = Math.max(12, Math.round(t.size * (bw / 720))) + 'px';
+    d.style.top = t.position === 'top' ? '14%' : t.position === 'bottom' ? '86%' : '50%';
+    if (t.align === 'left') { d.style.left = '6%'; d.style.transform = 'translate(0,-50%)'; d.style.textAlign = 'left'; }
+    else if (t.align === 'right') { d.style.left = '94%'; d.style.transform = 'translate(-100%,-50%)'; d.style.textAlign = 'right'; }
+    else { d.style.left = '50%'; d.style.transform = 'translate(-50%,-50%)'; d.style.textAlign = 'center'; }
+    d.style.opacity = '0';
+    layer.appendChild(d);
+    t._el = d;
+  });
+  updateTextLayer();
+}
+function updateTextLayer() {
+  texts.forEach((t) => {
+    const d = t._el;
+    if (!d || !d.isConnected) return;
+    if (timelineTime < t.start || timelineTime > t.end) { d.style.opacity = '0'; return; }
+    let alpha = 1, dy = 0;
+    if (t.anim === 'fade') alpha = clamp((timelineTime - t.start) / 0.5, 0, 1);
+    if (t.anim === 'up') { alpha = clamp((timelineTime - t.start) / 0.5, 0, 1); dy = (1 - alpha) * 40; }
+    d.style.opacity = String(alpha);
+    const base = t.align === 'left' ? 'translate(0,-50%)' : t.align === 'right' ? 'translate(-100%,-50%)' : 'translate(-50%,-50%)';
+    d.style.transform = dy ? base + ' translateY(' + dy.toFixed(0) + 'px)' : base;
+  });
+}
+
 /* ---------------- History (undo / redo) ---------------- */
 function snapshotState() {
   return {
@@ -371,6 +425,7 @@ function updateHistoryUI() {
 /* ---------------- Ratio / rotate / flip ---------------- */
 function applyRatio() {
   if (!videoReady) return;
+  // Canvas chỉ dùng khi xuất video.
   if (ratio === 'orig') {
     const w = Math.min(1280, videoMeta.width);
     stage.width = w;
@@ -379,11 +434,25 @@ function applyRatio() {
     stage.width = RATIO_SIZES[ratio][0];
     stage.height = RATIO_SIZES[ratio][1];
   }
-  drawFrame();
+  // Hộp xem trước: vừa khung hình, đúng tỉ lệ đã chọn.
+  const swapped = rotation === 90 || rotation === 270;
+  let ar;
+  if (ratio === 'orig') ar = swapped ? videoMeta.height / videoMeta.width : videoMeta.width / videoMeta.height;
+  else { const [w, h] = RATIO_SIZES[ratio]; ar = swapped ? h / w : w / h; }
+  const wrap = $('previewWrap');
+  const ww = Math.max(1, wrap.clientWidth - 8), wh = Math.max(1, wrap.clientHeight - 8);
+  let bw = ww, bh = bw / ar;
+  if (bh > wh) { bh = wh; bw = bh * ar; }
+  const box = $('previewBox');
+  box.style.width = Math.max(1, Math.floor(bw)) + 'px';
+  box.style.height = Math.max(1, Math.floor(bh)) + 'px';
+  applyPreviewStyle();
+  renderTextLayer();
+  if (isExporting) drawFrame();
 }
 function setRatio(r) { ratio = r; applyRatio(); pushHistory(); if (activeTool === 'ratio') renderSheet(); }
-function rotateVideo() { rotation = (rotation + 90) % 360; drawFrame(); pushHistory(); if (activeTool === 'ratio') renderSheet(); }
-function flipVideo() { flipH = !flipH; drawFrame(); pushHistory(); if (activeTool === 'ratio') renderSheet(); }
+function rotateVideo() { rotation = (rotation + 90) % 360; applyRatio(); pushHistory(); if (activeTool === 'ratio') renderSheet(); }
+function flipVideo() { flipH = !flipH; applyPreviewStyle(); pushHistory(); if (activeTool === 'ratio') renderSheet(); }
 
 /* ---------------- Timeline ---------------- */
 function renderTimeline() {
@@ -473,13 +542,15 @@ function onVideoFile(file) {
 }
 function showEditor() {
   $('emptyState').classList.add('hidden');
+  $('previewBox').classList.remove('hidden');
   $('playBtn').classList.remove('hidden');
   $('timeLabel').classList.remove('hidden');
   $('timelineWrap').classList.remove('hidden');
-  drawFrame();
+  applyRatio();
 }
 function showEmpty() {
   $('emptyState').classList.remove('hidden');
+  $('previewBox').classList.add('hidden');
   $('playBtn').classList.add('hidden');
   $('timeLabel').classList.add('hidden');
   $('timelineWrap').classList.add('hidden');
@@ -729,7 +800,7 @@ function renderSheet() {
       (texts.length ? '<div class="sheet-row"><label>Các chữ đã thêm (chạm để sửa)</label><div class="chip-row">' +
         texts.map((x) => '<button class="chip' + (x.id === selTextId ? ' sel' : '') + '" data-textid="' + x.id + '">' + escapeHtml(x.text) + '</button>').join('') +
         '</div></div>' : '');
-    const apply = (patch) => { if (!selTextId) return; Object.assign(selText(), patch); drawFrame(); };
+    const apply = (patch) => { if (!selTextId) return; Object.assign(selText(), patch); renderTextLayer(); };
     $('txtAdd').addEventListener('click', () => {
       const v = $('txtInput').value.trim();
       if (!v) { toast('Nhập chữ trước nhé.'); return; }
@@ -738,7 +809,7 @@ function renderSheet() {
       selTextId = nt.id;
       pushHistory();
       renderSheet();
-      drawFrame();
+      renderTextLayer();
     });
     const del = $('txtDel');
     if (del) del.addEventListener('click', () => {
@@ -746,7 +817,7 @@ function renderSheet() {
       selTextId = null;
       pushHistory();
       renderSheet();
-      drawFrame();
+      renderTextLayer();
     });
     $('txtInput').addEventListener('input', () => { if (selTextId) { apply({ text: $('txtInput').value }); } });
     $('txtInput').addEventListener('change', () => { if (selTextId) pushHistory(); });
@@ -774,7 +845,7 @@ function renderSheet() {
       texts.push(nt);
       selTextId = nt.id;
       pushHistory();
-      drawFrame();
+      renderTextLayer();
       toast('Đã thêm nhãn dán.');
     }));
     return;
@@ -844,13 +915,13 @@ function renderSheet() {
       '<input type="range" id="cRange" min="50" max="150" step="5" value="' + filterState.contrast + '"></div>' +
       '<div class="sheet-row"><label>Độ bão hòa: <span class="val" id="sVal">' + filterState.saturate + '%</span></label>' +
       '<input type="range" id="sRange" min="0" max="200" step="5" value="' + filterState.saturate + '"></div>' +
-      '<p class="mini">Bộ lọc màu cần iOS 18 trở lên mới xem trước được; máy cũ hơn vẫn xuất được nhưng không áp bộ lọc.</p>';
+      '<p class="mini">Bộ lọc xem trước trực tiếp trên video (dùng bộ lọc CSS của trình duyệt, chạy bằng phần cứng nên mượt).</p>';
     body.querySelectorAll('[data-filter]').forEach((b) => b.addEventListener('click', () => {
       filterState.preset = b.dataset.filter;
-      pushHistory(); drawFrame(); renderSheet();
+      pushHistory(); applyPreviewStyle(); renderSheet();
     }));
     const bind = (id, key, valId) => {
-      $(id).addEventListener('input', () => { filterState[key] = parseInt($(id).value, 10); $(valId).textContent = $(id).value + '%'; drawFrame(); });
+      $(id).addEventListener('input', () => { filterState[key] = parseInt($(id).value, 10); $(valId).textContent = $(id).value + '%'; applyPreviewStyle(); });
       $(id).addEventListener('change', pushHistory);
     };
     bind('bRange', 'brightness', 'bVal');
@@ -872,7 +943,7 @@ function renderSheet() {
       pushHistory();
       renderTimeline();
       renderSheet();
-      drawFrame();
+      updateTextLayer();
     }));
     return;
   }
@@ -1007,8 +1078,7 @@ function init() {
   $('delSegBtn').addEventListener('click', deleteSelected);
   const tw = $('trackWrap');
   tw.addEventListener('pointerdown', (e) => { timelineSeekFromEvent(e); const mv = (ev) => timelineSeekFromEvent(ev); const up = () => { window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); }; window.addEventListener('pointermove', mv); window.addEventListener('pointerup', up); });
-  // Sau khi video seek xong mới có khung hình đúng -> vẽ lại để canvas không hiện khung cũ.
-  videoEl.addEventListener('seeked', () => { if (videoReady) drawFrame(); });
+  window.addEventListener('resize', () => { if (videoReady) applyRatio(); });
   document.addEventListener('keydown', (e) => { if (e.code === 'Space' && videoReady && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') { e.preventDefault(); togglePlay(); } });
   showEmpty();
   updateHistoryUI();
