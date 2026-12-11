@@ -49,6 +49,7 @@ let speed = 1;
 let ratio = 'orig', rotation = 0, flipH = false;
 let filterState = { preset: 'orig', brightness: 100, contrast: 100, saturate: 100 };
 let music = null;     // {name, buffer, duration, volume, speed, loop, trimStart, trimEnd, offset}
+let muteOriginal = false; // tắt âm clip gốc (chỉ nghe nhạc nền/lời thoại)
 let musicPlaying = false, musicStartedAt = 0;
 let playing = false, timelineTime = 0;
 let playSegIdx = 0; // đoạn đang phát — tick đọc giờ từ chính video, không tự đếm
@@ -96,7 +97,7 @@ async function ensureAudio() {
 
 function applyVolume() {
   if (!audioCtx || !videoGain) return;
-  videoGain.gain.value = 1;
+  videoGain.gain.value = muteOriginal ? 0 : 1;
   if (musicGain) musicGain.gain.value = music ? (music.volume ?? 0.9) : 0;
 }
 
@@ -391,7 +392,7 @@ function snapshotState() {
   return {
     segments: JSON.parse(JSON.stringify(segments)),
     texts: JSON.parse(JSON.stringify(texts)),
-    speed, ratio, rotation, flipH,
+    speed, ratio, rotation, flipH, muteOriginal,
     filterState: { ...filterState },
   };
 }
@@ -406,10 +407,12 @@ function applySnapshot(s) {
   segments = JSON.parse(JSON.stringify(s.segments));
   texts = JSON.parse(JSON.stringify(s.texts));
   speed = s.speed; ratio = s.ratio; rotation = s.rotation; flipH = s.flipH;
+  muteOriginal = !!s.muteOriginal;
   filterState = { ...s.filterState };
   selSeg = segments.length ? clamp(selSeg, 0, segments.length - 1) : -1;
   timelineTime = clamp(timelineTime, 0, totalDuration());
   applyRatio();
+  applyVolume();
   renderTimeline();
   seekToTimeline(timelineTime);
   updateHistoryUI();
@@ -856,6 +859,10 @@ function renderSheet() {
       '<div class="sheet-row"><label>Nhạc nền' + (music ? ': <span class="val">' + escapeHtml(music.name) + ' · ' + fmt1(music.duration) + '</span>' : ' <span class="val">chưa có</span>') + '</label>' +
       '<div class="seg-row"><button class="btn-outline" id="musicPick">Chọn file nhạc</button>' +
       (music ? '<button class="btn-outline danger" id="musicRemove">Xóa nhạc</button>' : '') + '</div></div>' +
+      '<div class="sheet-row"><label>Âm clip gốc</label><div class="chip-row">' +
+      '<button class="chip' + (!muteOriginal ? ' sel' : '') + '" id="origSoundOn">Có tiếng</button>' +
+      '<button class="chip' + (muteOriginal ? ' sel' : '') + '" id="origSoundOff">Tắt tiếng</button></div>' +
+      '<p class="mini">Tắt tiếng để video xuất ra chỉ còn nhạc nền / lời thoại, không nghe tiếng gốc của clip.</p></div>' +
       '<div class="sheet-row"><label>Âm thanh từ Voice Clone</label>' +
       '<button class="btn-outline" id="cloneLoad" style="width:100%">Lấy âm thanh từ Voice Clone</button>' +
       '<div id="cloneList"></div></div>' +
@@ -878,6 +885,8 @@ function renderSheet() {
         '<button class="chip' + (!music.loop ? ' sel' : '') + '" id="loopOff">Tắt</button></div></div>'
         : '');
     $('musicPick').addEventListener('click', () => $('musicInput').click());
+    $('origSoundOn').addEventListener('click', () => { muteOriginal = false; applyVolume(); pushHistory(); renderSheet(); });
+    $('origSoundOff').addEventListener('click', () => { muteOriginal = true; applyVolume(); pushHistory(); renderSheet(); });
     const mr = $('musicRemove');
     if (mr) mr.addEventListener('click', () => { pauseMusic(); music = null; applyVolume(); renderSheet(); });
     $('cloneLoad').addEventListener('click', loadCloneList);
