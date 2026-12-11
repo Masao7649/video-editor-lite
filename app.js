@@ -69,7 +69,7 @@ const FILTERS = {
 const RATIO_SIZES = { '9:16': [720, 1280], '16:9': [1280, 720], '1:1': [720, 720] };
 
 /* ---------------- Audio (lazy — never at load) ---------------- */
-let audioCtx = null, videoSrcNode = null, videoGain = null, musicGain = null, exportDest = null;
+let audioCtx = null, videoSrcNode = null, videoGain = null, musicGain = null, exportDest = null, masterComp = null;
 
 async function ensureAudio() {
   if (audioCtx) {
@@ -82,10 +82,19 @@ async function ensureAudio() {
   exportDest = audioCtx.createMediaStreamDestination();
   videoGain = audioCtx.createGain();
   musicGain = audioCtx.createGain();
-  videoGain.connect(audioCtx.destination);
-  videoGain.connect(exportDest);
-  musicGain.connect(audioCtx.destination);
-  musicGain.connect(exportDest);
+  // Bộ nén chống vỡ tiếng: tiếng gốc (gain 1.0) + nhạc nền (tới 0.9) trộn vào nhau
+  // có thể vượt quá 0dB gây rè/vỡ tiếng khi xuất. Cho cả hai đi qua compressor
+  // để giữ mức âm lượng trong giới hạn, tiếng rõ hơn.
+  masterComp = audioCtx.createDynamicsCompressor();
+  masterComp.threshold.value = -12;
+  masterComp.knee.value = 20;
+  masterComp.ratio.value = 8;
+  masterComp.attack.value = 0.003;
+  masterComp.release.value = 0.25;
+  videoGain.connect(masterComp);
+  musicGain.connect(masterComp);
+  masterComp.connect(audioCtx.destination);
+  masterComp.connect(exportDest);
   try {
     videoSrcNode = audioCtx.createMediaElementSource(videoEl);
     videoSrcNode.connect(videoGain);
@@ -263,10 +272,19 @@ function requestExportFrame() {
   if (!isExporting || !exportManualFrames) return;
   videoEl.requestVideoFrameCallback(() => {
     if (!isExporting || !exportManualFrames) return;
-    const cur = segments[playSegIdx];
-    if (cur) timelineTime = segTimelineStart(playSegIdx) + (videoEl.currentTime - cur.srcStart) / speed;
-    drawFrame();
-    try { if (exportVideoTrack) exportVideoTrack.requestFrame(); } catch (e) {}
+    const now = performance.now();
+    // Giới hạn tối đa 30 khung/giây: video gốc 60fps chỉ lấy mỗi khung thứ hai.
+    // Giảm một nửa khối lượng mã hóa để máy kịp xử lý trong thời gian thực,
+    // video ra đều 30fps và mượt, đồng thời giảm tải CPU giúp âm thanh không bị rè/giật.
+    // Ngưỡng 28ms (thấp hơn 33.3ms của 30fps một chút) để không bỏ sót khung của video 30fps
+    // khi nhịp trình chiếu hơi lệch.
+    if (now - lastExportFrameTime >= 28) {
+      lastExportFrameTime = now;
+      const cur = segments[playSegIdx];
+      if (cur) timelineTime = segTimelineStart(playSegIdx) + (videoEl.currentTime - cur.srcStart) / speed;
+      drawFrame();
+      try { if (exportVideoTrack) exportVideoTrack.requestFrame(); } catch (e) {}
+    }
     requestExportFrame();
   });
 }
@@ -997,6 +1015,7 @@ function renderSheet() {
 let isExporting = false, exportCancelled = false, exportMime = '', recChunks = [], recorder = null, exportStream = null;
 let lastExportBlob = null, lastExportName = '';
 let exportManualFrames = false, exportVideoTrack = null; // ghi từng khung hình theo video (requestVideoFrameCallback + requestFrame)
+let lastExportFrameTime = 0; // mốc giờ khung hình xuất gần nhất (để giới hạn tối đa 30fps)
 
 function updateExportUI() {
   const total = totalDuration();
@@ -1032,6 +1051,7 @@ async function startExport() {
   // không giật khi TikTok mã hóa lại. Không hỗ trợ thì quay về captureStream(30).
   exportManualFrames = typeof videoEl.requestVideoFrameCallback === 'function';
   exportVideoTrack = null;
+  lastExportFrameTime = 0;
   let stream;
   if (exportManualFrames) {
     stream = stage.captureStream(0);
