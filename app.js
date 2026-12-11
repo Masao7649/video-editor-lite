@@ -254,24 +254,25 @@ function tick() {
     if (cur) timelineTime = segTimelineStart(playSegIdx) + (videoEl.currentTime - cur.srcStart) / speed;
   }
   // Xem trước là thẻ <video> thật nên không vẽ canvas nữa — chỉ vẽ khi xuất (để ghi hình).
-  // Khi xuất bằng chế độ manual (RVFC), khung hình đã được vẽ + ghi trong requestExportFrame(),
+  // Khi xuất bằng RVFC, khung hình đã được vẽ trong requestExportFrame(),
   // tick() chỉ cập nhật giao diện, không vẽ lại qua rAF nữa.
   updateTextLayer();
   updatePlayhead();
   updateTimeLabel();
-  if (isExporting) { if (!exportManualFrames) drawFrame(); updateExportUI(); }
+  if (isExporting) { if (!exportUseRVFC) drawFrame(); updateExportUI(); }
 }
 
-/* Vòng lặp ghi khung hình khi xuất (chế độ manual): mỗi khi video trình chiếu một
-   khung hình mới thì vẽ khung đó lên canvas rồi ghi đúng 1 khung hình.
-   Nhờ vậy video xuất ra có nhịp khung hình đều (constant frame rate), không bị
-   trùng/bỏ khung như khi captureStream(30) lấy mẫu canvas theo đồng hồ wall-clock
-   trong lúc rAF bị rớt khung vì máy bận mã hóa — đó là nguyên nhân video lên
-   TikTok bị giật. */
+/* Vòng lặp vẽ khung hình khi xuất: mỗi khi video trình chiếu một khung hình mới
+   thì vẽ khung đó lên canvas (giới hạn tối đa 30fps). Canvas được cập nhật đồng bộ
+   với nhịp trình chiếu của video nên mượt hơn vẽ qua rAF (rAF rớt khung khi máy bận).
+   Việc ghi hình để trình duyệt tự lấy mẫu ở 30fps (captureStream(30)) — chế độ
+   manual captureStream(0) + requestFrame() trên iOS Safari làm rớt khung (video
+   gốc 30fps/1291 khung mà bản xuất ra chỉ còn 1076 khung, nhịp không đều), nên
+   quay về chế độ tự động cho chắc. */
 function requestExportFrame() {
-  if (!isExporting || !exportManualFrames) return;
+  if (!isExporting || !exportUseRVFC) return;
   videoEl.requestVideoFrameCallback(() => {
-    if (!isExporting || !exportManualFrames) return;
+    if (!isExporting || !exportUseRVFC) return;
     const now = performance.now();
     // Giới hạn tối đa 30 khung/giây: video gốc 60fps chỉ lấy mỗi khung thứ hai.
     // Giảm một nửa khối lượng mã hóa để máy kịp xử lý trong thời gian thực,
@@ -283,7 +284,6 @@ function requestExportFrame() {
       const cur = segments[playSegIdx];
       if (cur) timelineTime = segTimelineStart(playSegIdx) + (videoEl.currentTime - cur.srcStart) / speed;
       drawFrame();
-      try { if (exportVideoTrack) exportVideoTrack.requestFrame(); } catch (e) {}
     }
     requestExportFrame();
   });
@@ -1014,7 +1014,7 @@ function renderSheet() {
 /* ---------------- Export ---------------- */
 let isExporting = false, exportCancelled = false, exportMime = '', recChunks = [], recorder = null, exportStream = null;
 let lastExportBlob = null, lastExportName = '';
-let exportManualFrames = false, exportVideoTrack = null; // ghi từng khung hình theo video (requestVideoFrameCallback + requestFrame)
+let exportUseRVFC = false; // vẽ khung hình xuất theo nhịp video (requestVideoFrameCallback), không qua rAF
 let lastExportFrameTime = 0; // mốc giờ khung hình xuất gần nhất (để giới hạn tối đa 30fps)
 
 function updateExportUI() {
@@ -1045,32 +1045,22 @@ async function startExport() {
   pauseMusic();
   if (music) music.offset = 0;
   seekToTimeline(0);
-  // Ghi khung hình theo video thật (manual) khi trình duyệt hỗ trợ:
-  // captureStream(0) + requestFrame() — mỗi khung hình video được ghi đúng 1 lần,
-  // đồng bộ với nhịp trình chiếu của video, cho ra video có frame rate đều,
-  // không giật khi TikTok mã hóa lại. Không hỗ trợ thì quay về captureStream(30).
-  exportManualFrames = typeof videoEl.requestVideoFrameCallback === 'function';
-  exportVideoTrack = null;
+  // Ghi hình ở chế độ tự động 30fps (captureStream(30)); canvas được cập nhật
+  // theo nhịp video qua requestVideoFrameCallback (xem requestExportFrame).
+  // Chế độ manual captureStream(0) + requestFrame() đã thử ở v6/v7 nhưng trên
+  // iOS Safari làm rớt khung (video gốc 30fps/1291 khung mà bản xuất chỉ còn
+  // 1076 khung, nhịp không đều), nên quay về tự động cho chắc.
+  exportUseRVFC = typeof videoEl.requestVideoFrameCallback === 'function';
   lastExportFrameTime = 0;
-  let stream;
-  if (exportManualFrames) {
-    stream = stage.captureStream(0);
-    exportVideoTrack = stream.getVideoTracks()[0] || null;
-    if (!exportVideoTrack || typeof exportVideoTrack.requestFrame !== 'function') {
-      exportManualFrames = false;
-      try { stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
-      stream = stage.captureStream(30);
-      exportVideoTrack = null;
-    }
-  } else {
-    stream = stage.captureStream(30);
-  }
+  const stream = stage.captureStream(30);
   if (exportDest) {
     const audioTrack = exportDest.stream.getAudioTracks()[0];
     if (audioTrack) stream.addTrack(audioTrack);
   }
   try {
-    recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 5000000 });
+    // 3 Mbps thay vì 5 Mbps: đủ nét cho TikTok 720p, giảm tải mã hóa để máy
+    // kịp xử lý trong thời gian thực và không rớt khung.
+    recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 3000000 });
   } catch (e) { isExporting = false; document.body.classList.remove('exporting'); $('exportModal').classList.add('hidden'); toast('Không khởi động được bộ ghi.'); return; }
   recorder.ondataavailable = (e) => { if (e.data && e.data.size) recChunks.push(e.data); };
   recorder.onstop = onExportStop;
@@ -1081,7 +1071,7 @@ async function startExport() {
   videoEl.playbackRate = speed;
   videoEl.play().catch(() => {});
   if (music) startMusic();
-  if (exportManualFrames) requestExportFrame();
+  if (exportUseRVFC) requestExportFrame();
 }
 function cancelExport() {
   if (!isExporting) return;
