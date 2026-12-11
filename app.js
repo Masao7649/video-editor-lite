@@ -47,6 +47,7 @@ let filterState = { preset: 'orig', brightness: 100, contrast: 100, saturate: 10
 let music = null;     // {name, buffer, duration, volume, speed, loop, trimStart, trimEnd, offset}
 let musicPlaying = false, musicStartedAt = 0;
 let playing = false, timelineTime = 0;
+let playSegIdx = 0; // đoạn đang phát — tick đọc giờ từ chính video, không tự đếm
 let activeTool = null;
 let history = [], histIdx = -1;
 
@@ -181,6 +182,7 @@ function seekToTimeline(t) {
   timelineTime = clamp(t, 0, totalDuration());
   if (!videoReady) return;
   const m = timelineToSource(timelineTime);
+  playSegIdx = m.index;
   if (Math.abs(videoEl.currentTime - m.source) > 0.08) videoEl.currentTime = m.source;
   drawFrame();
   updateTimeLabel();
@@ -193,6 +195,8 @@ async function play() {
   const ac = await ensureAudio();
   if (!ac) return;
   if (timelineTime >= totalDuration() - 0.05) seekToTimeline(0);
+  // Đồng bộ đoạn đang phát với vị trí hiện tại (sau khi cắt/xóa đoạn, chỉ số có thể lệch).
+  playSegIdx = timelineToSource(timelineTime).index;
   playing = true;
   updatePlayBtn();
   videoEl.playbackRate = speed;
@@ -212,12 +216,31 @@ function tick() {
   requestAnimationFrame(tick);
   if (!videoReady) return;
   if (playing) {
-    const m = timelineToSource(timelineTime);
-    timelineTime += 1 / 60;
-    if (timelineTime >= totalDuration()) { timelineTime = totalDuration(); pausePlayback(); }
-    else if (Math.abs(videoEl.currentTime - m.source) > 0.35) videoEl.currentTime = m.source;
+    // Lấy giờ từ chính video đang chạy (đồng hồ thật), không tự đếm 1/60 mỗi khung hình.
+    // Cách cũ tự đếm rồi liên tục seek video về cho khớp -> video giật.
+    const seg = segments[playSegIdx];
+    if (seg && videoEl.currentTime >= seg.srcEnd - 0.03) {
+      if (playSegIdx < segments.length - 1) {
+        // Hết một đoạn: nhảy sang đầu đoạn kế (chỉ seek đúng 1 lần mỗi lần chuyển đoạn).
+        playSegIdx++;
+        videoEl.currentTime = segments[playSegIdx].srcStart;
+      } else {
+        // Hết video.
+        timelineTime = totalDuration();
+        if (isExporting) { try { if (recorder && recorder.state !== 'inactive') recorder.stop(); } catch (e) {} }
+        pausePlayback();
+        updatePlayhead();
+        updateTimeLabel();
+        drawFrame();
+        return;
+      }
+    }
+    const cur = segments[playSegIdx];
+    if (cur) timelineTime = segTimelineStart(playSegIdx) + (videoEl.currentTime - cur.srcStart) / speed;
   }
-  drawFrame();
+  // Khi tạm dừng thì không vẽ lại mỗi khung hình (tiết kiệm pin/CPU); khung hình đã được vẽ
+  // khi seek / đổi bộ lọc / đổi chữ, và khi video seek xong (sự kiện 'seeked').
+  if (playing || isExporting) drawFrame();
   updatePlayhead();
   updateTimeLabel();
   if (isExporting) updateExportUI();
@@ -234,6 +257,8 @@ function updatePlayhead() {
 
 function buildFilterString() {
   const p = filterState.preset;
+  // Không có bộ lọc nào bật -> trả 'none' để trình duyệt khỏi chạy pipeline lọc (mượt hơn).
+  if (p === 'orig' && filterState.brightness === 100 && filterState.contrast === 100 && filterState.saturate === 100) return 'none';
   let f = '';
   if (p === 'sang') f += 'brightness(1.15) ';
   if (p === 'am') f += 'sepia(0.35) saturate(1.3) ';
@@ -982,6 +1007,8 @@ function init() {
   $('delSegBtn').addEventListener('click', deleteSelected);
   const tw = $('trackWrap');
   tw.addEventListener('pointerdown', (e) => { timelineSeekFromEvent(e); const mv = (ev) => timelineSeekFromEvent(ev); const up = () => { window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); }; window.addEventListener('pointermove', mv); window.addEventListener('pointerup', up); });
+  // Sau khi video seek xong mới có khung hình đúng -> vẽ lại để canvas không hiện khung cũ.
+  videoEl.addEventListener('seeked', () => { if (videoReady) drawFrame(); });
   document.addEventListener('keydown', (e) => { if (e.code === 'Space' && videoReady && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') { e.preventDefault(); togglePlay(); } });
   showEmpty();
   updateHistoryUI();
